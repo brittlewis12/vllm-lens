@@ -55,6 +55,11 @@ def _merge_captured_states(
     Each capturing rank's tensor is sorted by global layer index.
     Because lower PP ranks hold earlier layers, concatenating non-None
     results along dim 0 produces correct global layer ordering.
+
+    Multi-carrier dicts: each carrier (``residual_stream``,
+    ``attn_output``, ``mlp_output``) is merged independently.  Carriers
+    that any PP rank captured are concatenated in rank order; carriers
+    no rank captured are absent from the returned dict.
     """
     if not states:
         return None
@@ -67,15 +72,24 @@ def _merge_captured_states(
         return None
     if len(parts) == 1:
         return parts[0]["activations"]
-    merged = torch.cat([p["activations"]["residual_stream"] for p in parts], dim=0)
-    return {"residual_stream": merged}
+    merged: dict[str, Any] = {}
+    carrier_keys: set[str] = set()
+    for p in parts:
+        carrier_keys.update(p["activations"].keys())
+    for carrier in carrier_keys:
+        tensors = [
+            p["activations"][carrier] for p in parts if carrier in p["activations"]
+        ]
+        if tensors:
+            merged[carrier] = torch.cat(tensors, dim=0)
+    return merged
 
 
 def _trim_activations(
     activations: dict[str, Any],
     expected_len: int,
 ) -> None:
-    """Trim residual stream activations and input_ids to the expected length.
+    """Trim activations and input_ids to the expected length.
 
     The vLLM v1 scheduler may execute one extra forward pass after the EOS
     stop condition is hit, because ``schedule()`` commits the next step
@@ -83,12 +97,13 @@ def _trim_activations(
     discards the extra output tokens
     (``vllm.v1.core.sched.scheduler.Scheduler.update_from_output`` skips
     already-finished requests), but our activation capture hooks still fire
-    during that extra pass.  This trims the surplus positions so the
-    residual stream shape is always deterministic.
+    during that extra pass.  This trims the surplus positions so each
+    carrier's shape is deterministic.
     """
-    rs = activations.get("residual_stream")
-    if rs is not None and rs.shape[1] > expected_len:
-        activations["residual_stream"] = rs[:, :expected_len, :]
+    for carrier in ("residual_stream", "attn_output", "mlp_output"):
+        t = activations.get(carrier)
+        if t is not None and t.shape[1] > expected_len:
+            activations[carrier] = t[:, :expected_len, :]
     ids = activations.get("input_ids")
     if ids is not None and len(ids) > expected_len:
         activations["input_ids"] = ids[:expected_len]
@@ -155,7 +170,10 @@ async def _patched_generate(
         pass
 
     extra = effective_params.extra_args or {}
-    wants_activations = extra.get("output_residual_stream") is not None
+    wants_activations = any(
+        extra.get(k) is not None
+        for k in ("output_residual_stream", "output_attn_output", "output_mlp_output")
+    )
     # Extract steering data and remove from extra_args before vLLM
     # serialises the SamplingParams (tensors don't survive msgspec).
     steering_vectors = extra.pop("apply_steering_vectors", None)
@@ -234,7 +252,14 @@ def _patched_llm_generate(
         params_list = []
 
     wants_activations = any(
-        (sp.extra_args or {}).get("output_residual_stream") is not None
+        any(
+            (sp.extra_args or {}).get(k) is not None
+            for k in (
+                "output_residual_stream",
+                "output_attn_output",
+                "output_mlp_output",
+            )
+        )
         for sp in params_list
     )
 

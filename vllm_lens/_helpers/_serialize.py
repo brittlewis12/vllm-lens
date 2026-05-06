@@ -82,13 +82,18 @@ def deserialize_tensor(d: dict[str, Any]) -> torch.Tensor:
 def serialize_activations(tensor_dict: dict[str, Any]) -> dict[str, Any]:
     """Convert a flat dict of torch tensors to a JSON-serializable form.
 
+    Input is a dict mapping carrier names to ``(n_layers, total_pos, d)``
+    tensors.  Carriers may include ``residual_stream``, ``attn_output``,
+    and ``mlp_output`` (any subset; each is serialized independently).
+
     Input::
 
-        {"residual_stream": Tensor(n_layers, total_pos, d)}
+        {"residual_stream": Tensor(n_layers, total_pos, d), ...}
 
     Output::
 
-        {"residual_stream": {"data": "<b64>", "dtype": "...", "shape": [...]}}
+        {"residual_stream": {"data": "<b64>", "dtype": "...", "shape": [...]},
+         ...}
     """
     return {name: serialize_tensor(t) for name, t in tensor_dict.items()}
 
@@ -100,11 +105,10 @@ def decode_activations(response_json: dict[str, Any]) -> dict[str, Any]:
     ``/v1/chat/completions`` and converts any base64 activation tensors
     back to ``torch.Tensor``.
 
-    Returns a dict like::
-
-        {"residual_stream": Tensor(n_layers, total_pos, d)}
-
-    If no ``activations`` key is present, returns an empty dict.
+    Returns a dict mapping carrier names to ``(n_layers, total_pos, d)``
+    tensors.  Carriers may include ``residual_stream``, ``attn_output``,
+    and ``mlp_output``.  If no ``activations`` key is present, returns
+    an empty dict.
     """
     raw = response_json.get("activations")
     if raw is None:

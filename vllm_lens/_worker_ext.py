@@ -1,13 +1,30 @@
 """
-Worker extension that captures residual-stream activations from
-configurable layers during transformer forward passes, and optionally
-applies steering vectors (activation additions) to modify the residual
-stream in-flight.
+Worker extension that captures activations from configurable layers and
+carriers during transformer forward passes, and optionally applies
+steering vectors (activation additions) to modify the residual stream
+in-flight.
 
-Uses PyTorch forward hooks on each decoder layer for concurrency-safe,
-per-request activation capture and steering.  Each hook checks the
-request's ``extra_args["output_residual_stream"]`` to decide whether to
-capture, and reads from ``_steering_data`` to apply any steering vectors.
+Carriers (per-request, opt-in via ``extra_args``):
+  - ``output_residual_stream``: post-layer residual stream
+    (the existing layer-level hook target; supports steering).
+  - ``output_attn_output``: post-``self_attn`` output, i.e. the attention
+    block's contribution to the residual stream prior to addition.
+  - ``output_mlp_output``: post-``mlp`` output, i.e. the MLP block's
+    contribution prior to its residual addition.
+
+Uses PyTorch forward hooks on each decoder layer (and on each
+``self_attn``/``mlp`` submodule when those carriers are requested) for
+concurrency-safe, per-request activation capture and steering.  Each hook
+checks the request's ``extra_args`` to decide whether to capture, and the
+layer-level hook reads from ``_steering_data`` to apply any steering
+vectors.
+
+Storage layout (instance-level, per request):
+    _captured_states[req_id] = {
+        carrier_str: {layer_idx: [tensor, ...]}
+    }
+where carrier_str is one of ``"residual_stream"``, ``"attn_output"``,
+``"mlp_output"``.
 """
 
 from __future__ import annotations
@@ -31,6 +48,13 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _ZSTD_COMPRESSOR = zstd.ZstdCompressor(level=1)
+
+# extra_args keys for each capturable carrier.
+CARRIER_KEYS: dict[str, str] = {
+    "residual_stream": "output_residual_stream",
+    "attn_output": "output_attn_output",
+    "mlp_output": "output_mlp_output",
+}
 
 
 def _get_layers(model: torch.nn.Module) -> torch.nn.ModuleList:
@@ -233,7 +257,7 @@ def _hook_inner(
                 per_req_steering[i], layer_idx, target, start, end, abs_start
             )
 
-    # --- Phase 3: capture activations (rank 0 only) -----------------
+    # --- Phase 3: capture residual-stream activations (rank 0 only) --
     if getattr(extension, "_should_capture", True):
         capture_src = modified_output if modified_output is not None else output
         hidden_states: Float[torch.Tensor, "total_tokens hidden_dim"]  # type: ignore[reportUndefinedVariable]
@@ -245,39 +269,120 @@ def _hook_inner(
         else:
             hidden_states = capture_src
 
-        for i in range(num_reqs):
-            req_id = req_ids[i]
-            req_state = runner.requests.get(req_id)
-            if req_state is None or req_state.sampling_params is None:
-                continue
-            extra = req_state.sampling_params.extra_args
-            if not extra:
-                continue
-
-            output_residual_stream = extra.get("output_residual_stream")
-            if output_residual_stream is None:
-                continue
-            if (
-                isinstance(output_residual_stream, list)
-                and layer_idx not in output_residual_stream
-            ):
-                continue
-
-            start = query_start_loc[i].item()
-            end = query_start_loc[i + 1].item()
-            # Blocking .cpu() benchmarked faster than non_blocking + event sync
-            activation: Float[torch.Tensor, "seq_len hidden_dim"] = hidden_states[  # type: ignore[reportUndefinedVariable]
-                start:end
-            ].cpu()
-
-            if req_id not in extension._captured_states:
-                extension._captured_states[req_id] = {}
-            layer_states = extension._captured_states[req_id]
-            if layer_idx not in layer_states:
-                layer_states[layer_idx] = []
-            layer_states[layer_idx].append(activation)
+        _capture_for_carrier(
+            extension=extension,
+            carrier="residual_stream",
+            layer_idx=layer_idx,
+            hidden_states=hidden_states,
+            num_reqs=num_reqs,
+            req_ids=req_ids,
+            runner=runner,
+            query_start_loc=query_start_loc,
+        )
 
     return modified_output
+
+
+def _capture_for_carrier(
+    *,
+    extension: HiddenStatesExtension,
+    carrier: str,
+    layer_idx: int,
+    hidden_states: torch.Tensor,
+    num_reqs: int,
+    req_ids: list[str],
+    runner: Any,
+    query_start_loc: torch.Tensor,
+) -> None:
+    """Slice and stash per-request activations for a single carrier × layer.
+
+    The same logic is used by all three forward hooks (residual stream from
+    the decoder-layer hook, attn_output from the ``self_attn`` submodule
+    hook, mlp_output from the ``mlp`` submodule hook).
+    """
+    extra_key = CARRIER_KEYS.get(carrier)
+    if extra_key is None:
+        return
+    for i in range(num_reqs):
+        req_id = req_ids[i]
+        req_state = runner.requests.get(req_id)
+        if req_state is None or req_state.sampling_params is None:
+            continue
+        extra = req_state.sampling_params.extra_args
+        if not extra:
+            continue
+
+        request = extra.get(extra_key)
+        if request is None:
+            continue
+        if isinstance(request, list) and layer_idx not in request:
+            continue
+
+        start = int(query_start_loc[i].item())
+        end = int(query_start_loc[i + 1].item())
+        # Blocking .cpu() benchmarked faster than non_blocking + event sync
+        activation: Float[torch.Tensor, "seq_len hidden_dim"] = hidden_states[  # type: ignore[reportUndefinedVariable]
+            start:end
+        ].cpu()
+
+        per_req = extension._captured_states.setdefault(req_id, {})
+        carrier_states = per_req.setdefault(carrier, {})
+        carrier_states.setdefault(layer_idx, []).append(activation)
+
+
+def _submodule_hook_inner(
+    extension: HiddenStatesExtension,
+    carrier: str,
+    layer_idx: int,
+    output: torch.Tensor | tuple[torch.Tensor, ...],
+) -> None:
+    """Capture-only hook for self_attn / mlp submodules.
+
+    These submodules don't participate in steering (we only steer the
+    residual stream at the layer boundary), so this is a thin
+    capture-only counterpart to ``_hook_inner``.
+    """
+    if not is_forward_context_available():
+        return
+    if not getattr(extension, "_should_capture", True):
+        return
+    runner = extension.model_runner
+    num_reqs = runner.input_batch.num_reqs
+    if num_reqs == 0:
+        return
+    req_ids = runner.input_batch.req_ids
+
+    ctx = get_forward_context()
+    attn_metadata = ctx.attn_metadata
+    if attn_metadata is None:
+        return
+    if isinstance(attn_metadata, list):
+        attn_metadata = attn_metadata[0]
+        if attn_metadata is None:
+            return
+    query_start_loc: Int[torch.Tensor, "num_reqs_plus1"] | None = None  # type: ignore[reportUndefinedVariable]
+    for _meta in attn_metadata.values():
+        if hasattr(_meta, "query_start_loc"):
+            query_start_loc = getattr(_meta, "query_start_loc")
+            break
+    if query_start_loc is None:
+        return
+
+    # self_attn returns a single Tensor; mlp returns a single Tensor.
+    if isinstance(output, tuple):
+        hidden = output[0]
+    else:
+        hidden = output
+    _capture_for_carrier(
+        extension=extension,
+        carrier=carrier,
+        layer_idx=layer_idx,
+        hidden_states=hidden,
+        num_reqs=num_reqs,
+        req_ids=req_ids,
+        runner=runner,
+        query_start_loc=query_start_loc,
+    )
 
 
 def _make_hook(extension: HiddenStatesExtension, layer_idx: int) -> Callable:
@@ -304,6 +409,30 @@ def _make_hook(extension: HiddenStatesExtension, layer_idx: int) -> Callable:
     return hook
 
 
+def _make_submodule_hook(
+    extension: HiddenStatesExtension, carrier: str, layer_idx: int
+) -> Callable:
+    """Create a capture-only forward hook for a self_attn / mlp submodule."""
+
+    def hook(
+        _module: torch.nn.Module,
+        _input: object,
+        output: torch.Tensor | tuple[torch.Tensor, ...],
+    ) -> None:
+        try:
+            _submodule_hook_inner(extension, carrier, layer_idx, output)
+        except Exception:
+            logger.warning(
+                "vllm-lens %s hook error on layer %d, skipping",
+                carrier,
+                layer_idx,
+                exc_info=True,
+            )
+        return None
+
+    return hook
+
+
 class HiddenStatesExtension:
     """Mixin injected into vLLM's GPU Worker at runtime.
 
@@ -322,10 +451,14 @@ class HiddenStatesExtension:
         parallel_config: ParallelConfig
 
     # Per-request captured activations:
-    # internal_req_id → { layer_idx → [tensor, ...] }
+    # internal_req_id → { carrier_str → { layer_idx → [tensor, ...] } }
+    # carrier_str ∈ {"residual_stream", "attn_output", "mlp_output"}.
     _captured_states: dict[
         str,
-        dict[int, list[Float[torch.Tensor, "seq_len hidden_dim"]]],  # type: ignore[reportUndefinedVariable]
+        dict[
+            str,
+            dict[int, list[Float[torch.Tensor, "seq_len hidden_dim"]]],  # type: ignore[reportUndefinedVariable]
+        ],
     ] = {}
     _hooks_installed: bool = False
 
@@ -337,7 +470,18 @@ class HiddenStatesExtension:
     _should_capture: bool = True
 
     def install_hooks(self) -> None:
-        """Register a forward hook on every decoder layer. Idempotent.
+        """Register forward hooks on every decoder layer. Idempotent.
+
+        Three hooks per layer:
+          - ``layer``-level hook: captures residual stream and applies
+            steering vectors.
+          - ``layer.self_attn``-level hook: captures attn-output (post
+            ``o_proj``).  Capture-only.
+          - ``layer.mlp``-level hook: captures mlp-output.  Capture-only.
+
+        The submodule hooks early-exit on ranks/requests that haven't
+        opted in via ``extra_args``, so unused carriers are essentially
+        free at runtime.
 
         Hooks are installed on **all** TP ranks because steering must
         modify hidden states everywhere.  Activation *capture* is gated
@@ -366,6 +510,20 @@ class HiddenStatesExtension:
             if isinstance(layer, PPMissingLayer):
                 continue
             layer.register_forward_hook(_make_hook(self, layer_idx))
+            # Submodule capture-only hooks.  Names match Qwen3DecoderLayer
+            # (``self_attn`` and ``mlp``); other architectures may differ.
+            # ``Any`` to allow duck-typed traversal of submodule attrs.
+            layer_any: Any = layer
+            attn_mod = getattr(layer_any, "self_attn", None)
+            if attn_mod is not None and hasattr(attn_mod, "register_forward_hook"):
+                attn_mod.register_forward_hook(
+                    _make_submodule_hook(self, "attn_output", layer_idx)
+                )
+            mlp_mod = getattr(layer_any, "mlp", None)
+            if mlp_mod is not None and hasattr(mlp_mod, "register_forward_hook"):
+                mlp_mod.register_forward_hook(
+                    _make_submodule_hook(self, "mlp_output", layer_idx)
+                )
 
     # ------------------------------------------------------------------
     # Steering data management (called via collective_rpc)
@@ -439,30 +597,33 @@ class HiddenStatesExtension:
 
             {
                 "activations": {
-                    "residual_stream": Tensor,  # (n_layers, total_pos, d_model)
+                    "residual_stream": Tensor,    # (n_layers, total_pos, d_model)
+                    "attn_output": Tensor,        # only present if requested
+                    "mlp_output": Tensor,         # only present if requested
                 }
             }
 
-        Layers are stacked in ascending order along dim 0.
+        Each carrier's layers are stacked in ascending order along dim 0.
+        Carriers that weren't opted into return no key in the dict.
         Removes the request's data after retrieval.
         """
         prefix = f"{external_req_id}-"
         for req_id in list(self._captured_states):
             if req_id.startswith(prefix):
-                layer_dict = self._captured_states.pop(req_id)
-                sorted_indices = sorted(layer_dict.keys())
-                per_layer: list[Float[torch.Tensor, "total_pos hidden_dim"]] = [  # type: ignore[reportUndefinedVariable]
-                    torch.cat(layer_dict[idx], dim=0) for idx in sorted_indices
-                ]
-                stacked: Float[torch.Tensor, "n_layers total_pos hidden_dim"] = (  # type: ignore[reportUndefinedVariable]
-                    torch.stack(per_layer, dim=0)
-                )
+                carrier_states = self._captured_states.pop(req_id)
+                activations: dict[str, Any] = {}
+                for carrier, layer_dict in carrier_states.items():
+                    if not layer_dict:
+                        continue
+                    sorted_indices = sorted(layer_dict.keys())
+                    per_layer: list[Float[torch.Tensor, "total_pos hidden_dim"]] = [  # type: ignore[reportUndefinedVariable]
+                        torch.cat(layer_dict[idx], dim=0) for idx in sorted_indices
+                    ]
+                    activations[carrier] = torch.stack(per_layer, dim=0)
+                if not activations:
+                    return None
                 return _ZSTD_COMPRESSOR.compress(
-                    pickle.dumps(
-                        {
-                            "activations": {"residual_stream": stacked},
-                        }
-                    )
+                    pickle.dumps({"activations": activations})
                 )
         return None
 
